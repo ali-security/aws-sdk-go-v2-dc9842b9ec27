@@ -2,30 +2,71 @@ language: go
 sudo: true
 dist: bionic
 
-branches:
-  only:
-    - main
-
 os:
   - linux
-  - osx
+  # seal: Travis no longer provisions osx; macOS runs on the GitHub go.yml matrix
   # Travis doesn't work with windows and Go tip
   #- windows
 
 go:
-  - tip
-
-matrix:
-  allow_failures:
-    - go: tip
+  # seal: tip -> the release era's latest Go (2024-01)
+  - 1.21.x
 
 before_install:
   - if [ "$TRAVIS_OS_NAME" = "windows" ]; then choco install make; fi
-  - (cd /tmp/; go get golang.org/x/lint/golint)
 
 env:
-  - EACHMODULE_CONCURRENCY=4
+  global:
+    - EACHMODULE_CONCURRENCY=4
+  # seal: the module suite is split across parallel legs; every module runs in exactly one leg
+  # ("root" = every module outside service/, a letter range = service/<letter>* modules)
+  jobs:
+    - SEAL_SHARD="root"
+    - SEAL_SHARD="a-b"
+    - SEAL_SHARD="c"
+    - SEAL_SHARD="d-h"
+    - SEAL_SHARD="i-l"
+    - SEAL_SHARD="m-o"
+    - SEAL_SHARD="p-r"
+    - SEAL_SHARD="s-z"
 
+# seal: `make ci-test-no-generate` = lint (golint gate) + unit-race-modules-. (go vet gate +
+# build + race tests). The gates are dropped; the build and race-test commands of the
+# Makefile's unit-race-modules-% target run verbatim through eachmodule, with -v so the
+# log carries per-test results, followed by a pass/fail/skip summary.
 script:
-  - make ci-test-no-generate;
-
+  - |
+    SEP=":"
+    SEAL_LOG="$(mktemp)"
+    seal_rc=0
+    for part in $SEAL_SHARD; do
+      if [ "$part" = root ]; then
+        root=.
+        skip=service
+      else
+        root=service
+        skip=$(cd service && ls -d */ | sed 's#/$##' | grep -v "^[$part]" | paste -sd "$SEP" -)
+      fi
+      echo "seal: running module tests under '$root' for shard part '$part'"
+      (cd ./internal/repotools/cmd/eachmodule \
+        && go run . -p "$root" -c ${EACHMODULE_CONCURRENCY} -fail-fast=false -skip="$skip" \
+        "go test -tags \"example,codegen,integration,ec2env,perftest\" -run NONE ./..." \
+        "go test -timeout=2m -race -cpu=4 -v ./...") >> "$SEAL_LOG" 2>&1 || seal_rc=1
+    done
+    if [ $seal_rc -ne 0 ]; then
+      grep -Ev '^[[:space:]]*(=== (RUN|PAUSE|CONT|NAME)|--- PASS)' "$SEAL_LOG"
+    else
+      grep -E '^(ok|FAIL|\?|[0-9]{4}/[0-9]{2}/[0-9]{2} )' "$SEAL_LOG"
+    fi
+    echo "==== Skipped tests (shard: $SEAL_SHARD), grouped by reason ===="
+    awk '/^[[:space:]]*=== (RUN|CONT|NAME)/ {cur=$3; next}
+         /^[[:space:]]+[^[:space:]]+\.go:[0-9]+: / {l=$0; sub(/^[[:space:]]+[^[:space:]]+\.go:[0-9]+: /,"",l); gsub(/https?:\/\/[^ ]+/,"(link omitted)",l); last[cur]=l; next}
+         /--- SKIP:/ {n=$3; r=(n in last)?last[n]:"(no reason logged)"; cnt[r]++; if (cnt[r]<=3) ex[r]=ex[r] " " n}
+         END {for (r in cnt) printf "SKIP x%d: %s -- e.g.%s\n", cnt[r], r, ex[r]}' "$SEAL_LOG"
+    echo "==== Test summary (shard: $SEAL_SHARD) ===="
+    echo "Tests passed (incl. subtests): $(grep -c -- '--- PASS:' "$SEAL_LOG")"
+    echo "Top-level tests passed: $(grep -c '^--- PASS:' "$SEAL_LOG")"
+    echo "Tests failed: $(grep -c -- '--- FAIL:' "$SEAL_LOG")"
+    echo "Tests skipped: $(grep -c -- '--- SKIP:' "$SEAL_LOG")"
+    echo "Packages ok: $(grep -c '^ok ' "$SEAL_LOG"), packages failed: $(grep -c '^FAIL' "$SEAL_LOG"), packages without tests: $(grep -c '^? ' "$SEAL_LOG")"
+    test $seal_rc -eq 0

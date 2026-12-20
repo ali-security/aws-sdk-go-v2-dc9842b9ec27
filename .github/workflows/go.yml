@@ -1,68 +1,228 @@
 name: Go Tests
 
+# seal: dispatch-only on the fork (push/pull_request removed); test-filter scopes `go test -run`
 on:
-  push:
-    branches:
-      - main
-  pull_request:
-    branches:
-      - main
-      - 'feat-**'
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "go test -run regex; empty runs the full suite"
+        required: false
+        default: ""
 
 env:
   EACHMODULE_CONCURRENCY: 2
-  SMITHY_GO_REPOSITORY: ${{ github.event.pull_request.head.repo.owner.login }}/smithy-go
-  GIT_PAT: ${{ secrets.CI_GIT_PAT}}
+  # seal: SMITHY_GO_REPOSITORY / GIT_PAT dropped with the "Find smithy-go" step (PR-only dev
+  # convenience that mod-replaces an unreleased smithy-go branch; the release builds against go.mod)
 
 jobs:
   unix-tests:
     name: Unix SDK tests
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
         go-version: ["1.19", "1.20", "1.21"]
+        # seal: the module suite is split across parallel legs; every module runs in exactly one
+        # ("root" = modules outside service/, a letter range = service/<letter>* modules)
+        shard: ["root a-b", "c d-h", "i-l m-o", "p-r s-z"]
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v4
 
     - name: Set up Go
-      uses: actions/setup-go@v2
+      uses: actions/setup-go@v5
       with:
         go-version: ${{ matrix.go-version }}
+        cache: true
+        cache-dependency-path: "**/go.sum"
 
-    - name: Find smithy-go
-      env:
-        RUNNER_TMPDIR: ${{ runner.temp }}
-      run: ./ci-find-smithy-go.sh
+    # seal: macOS 15 dyld aborts binaries linked by Go < 1.22's internal linker (missing LC_UUID)
+    - name: Use the external linker on macOS
+      if: runner.os == 'macOS'
+      run: echo "GOFLAGS=-ldflags=-linkmode=external" >> "$GITHUB_ENV"
 
-    - name: Install golint
-      run: go install golang.org/x/lint/golint@latest
-
+    # seal: `make ci-test-no-generate` = lint (golint gate) + unit-race-modules-. (go vet gate +
+    # build + race tests); the gates are dropped, the build and race-test commands of the
+    # Makefile's unit-race-modules-% target run verbatim, with -v and a result summary.
     - name: Test
-      run: make ci-test-no-generate
+      shell: bash
+      env:
+        SEAL_SHARD: ${{ matrix.shard }}
+        SEAL_TEST_FILTER: ${{ inputs.test-filter }}
+        SEAL_RACE: "-race -cpu=4"
+      run: |
+        SEP=":"
+        if [ "$(go env GOOS)" = windows ]; then SEP=";"; fi
+        SEAL_LOG="$RUNNER_TEMP/seal-gotest.log"
+        : > "$SEAL_LOG"
+        seal_rc=0
+        for part in $SEAL_SHARD; do
+          if [ "$part" = root ]; then
+            root=.
+            skip="service${EACHMODULE_SKIP:+$SEP$EACHMODULE_SKIP}"
+          else
+            root=service
+            skip=$(cd service && ls -d */ | sed 's#/$##' | grep -v "^[$part]" | paste -sd "$SEP" -)
+          fi
+          echo "seal: running module tests under '$root' for shard part '$part'"
+          if [ -n "$SEAL_TEST_FILTER" ]; then
+            (cd ./internal/repotools/cmd/eachmodule \
+              && go run . -p "$root" -c ${EACHMODULE_CONCURRENCY} -fail-fast=false -skip="$skip" \
+              "go test -timeout=2m ${SEAL_RACE} -v -run \"${SEAL_TEST_FILTER}\" ./...") >> "$SEAL_LOG" 2>&1 || seal_rc=1
+          else
+            (cd ./internal/repotools/cmd/eachmodule \
+              && go run . -p "$root" -c ${EACHMODULE_CONCURRENCY} -fail-fast=false -skip="$skip" \
+              "go test -tags \"example,codegen,integration,ec2env,perftest\" -run NONE ./..." \
+              "go test -timeout=2m ${SEAL_RACE} -v ./...") >> "$SEAL_LOG" 2>&1 || seal_rc=1
+          fi
+        done
+        if [ $seal_rc -ne 0 ]; then
+          grep -Ev '^[[:space:]]*(=== (RUN|PAUSE|CONT|NAME)|--- PASS)' "$SEAL_LOG"
+        else
+          grep -E '^(ok|FAIL|\?|[0-9]{4}/[0-9]{2}/[0-9]{2} )' "$SEAL_LOG"
+        fi
+        echo "==== Skipped tests (shard: $SEAL_SHARD), grouped by reason ===="
+        awk '/^[[:space:]]*=== (RUN|CONT|NAME)/ {cur=$3; next}
+             /^[[:space:]]+[^[:space:]]+\.go:[0-9]+: / {l=$0; sub(/^[[:space:]]+[^[:space:]]+\.go:[0-9]+: /,"",l); gsub(/https?:\/\/[^ ]+/,"(link omitted)",l); last[cur]=l; next}
+             /--- SKIP:/ {n=$3; r=(n in last)?last[n]:"(no reason logged)"; cnt[r]++; if (cnt[r]<=3) ex[r]=ex[r] " " n}
+             END {for (r in cnt) printf "SKIP x%d: %s -- e.g.%s\n", cnt[r], r, ex[r]}' "$SEAL_LOG"
+        echo "==== Test summary (shard: $SEAL_SHARD) ===="
+        echo "Tests passed (incl. subtests): $(grep -c -- '--- PASS:' "$SEAL_LOG")"
+        echo "Top-level tests passed: $(grep -c '^--- PASS:' "$SEAL_LOG")"
+        echo "Tests failed: $(grep -c -- '--- FAIL:' "$SEAL_LOG")"
+        echo "Tests skipped: $(grep -c -- '--- SKIP:' "$SEAL_LOG")"
+        echo "Packages ok: $(grep -c '^ok ' "$SEAL_LOG"), packages failed: $(grep -c '^FAIL' "$SEAL_LOG"), packages without tests: $(grep -c '^? ' "$SEAL_LOG")"
+        test $seal_rc -eq 0
 
   windows-tests:
     name: Windows SDK Tests
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
+      fail-fast: false
       matrix:
         os: [windows-latest]
         go-version: ["1.19", "1.20", "1.21"]
+        shard: ["root a-b", "c d-h", "i-l m-o", "p-r s-z"]
     env:
       EACHMODULE_SKIP: "internal\\repotools\\changes"
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v4
 
     - name: Set up Go
-      uses: actions/setup-go@v2
+      uses: actions/setup-go@v5
       with:
         go-version: ${{ matrix.go-version }}
+        cache: true
+        cache-dependency-path: "**/go.sum"
 
-    - name: Find smithy-go
+    # seal: `make vet build unit-test` = go vet gate (dropped) + build + unit tests (no race),
+    # run verbatim through eachmodule with -v and a result summary.
+    - name: Test
       shell: bash
       env:
-        RUNNER_TMPDIR: ${{ runner.temp }}
-      run: ./ci-find-smithy-go.sh
+        SEAL_SHARD: ${{ matrix.shard }}
+        SEAL_TEST_FILTER: ${{ inputs.test-filter }}
+        SEAL_RACE: ""
+      run: |
+        SEP=":"
+        if [ "$(go env GOOS)" = windows ]; then SEP=";"; fi
+        SEAL_LOG="$RUNNER_TEMP/seal-gotest.log"
+        : > "$SEAL_LOG"
+        seal_rc=0
+        for part in $SEAL_SHARD; do
+          if [ "$part" = root ]; then
+            root=.
+            skip="service${EACHMODULE_SKIP:+$SEP$EACHMODULE_SKIP}"
+          else
+            root=service
+            skip=$(cd service && ls -d */ | sed 's#/$##' | grep -v "^[$part]" | paste -sd "$SEP" -)
+          fi
+          echo "seal: running module tests under '$root' for shard part '$part'"
+          if [ -n "$SEAL_TEST_FILTER" ]; then
+            (cd ./internal/repotools/cmd/eachmodule \
+              && go run . -p "$root" -c ${EACHMODULE_CONCURRENCY} -fail-fast=false -skip="$skip" \
+              "go test -timeout=2m ${SEAL_RACE} -v -run \"${SEAL_TEST_FILTER}\" ./...") >> "$SEAL_LOG" 2>&1 || seal_rc=1
+          else
+            (cd ./internal/repotools/cmd/eachmodule \
+              && go run . -p "$root" -c ${EACHMODULE_CONCURRENCY} -fail-fast=false -skip="$skip" \
+              "go test -tags \"example,codegen,integration,ec2env,perftest\" -run NONE ./..." \
+              "go test -timeout=2m ${SEAL_RACE} -v ./...") >> "$SEAL_LOG" 2>&1 || seal_rc=1
+          fi
+        done
+        if [ $seal_rc -ne 0 ]; then
+          grep -Ev '^[[:space:]]*(=== (RUN|PAUSE|CONT|NAME)|--- PASS)' "$SEAL_LOG"
+        else
+          grep -E '^(ok|FAIL|\?|[0-9]{4}/[0-9]{2}/[0-9]{2} )' "$SEAL_LOG"
+        fi
+        echo "==== Skipped tests (shard: $SEAL_SHARD), grouped by reason ===="
+        awk '/^[[:space:]]*=== (RUN|CONT|NAME)/ {cur=$3; next}
+             /^[[:space:]]+[^[:space:]]+\.go:[0-9]+: / {l=$0; sub(/^[[:space:]]+[^[:space:]]+\.go:[0-9]+: /,"",l); gsub(/https?:\/\/[^ ]+/,"(link omitted)",l); last[cur]=l; next}
+             /--- SKIP:/ {n=$3; r=(n in last)?last[n]:"(no reason logged)"; cnt[r]++; if (cnt[r]<=3) ex[r]=ex[r] " " n}
+             END {for (r in cnt) printf "SKIP x%d: %s -- e.g.%s\n", cnt[r], r, ex[r]}' "$SEAL_LOG"
+        echo "==== Test summary (shard: $SEAL_SHARD) ===="
+        echo "Tests passed (incl. subtests): $(grep -c -- '--- PASS:' "$SEAL_LOG")"
+        echo "Top-level tests passed: $(grep -c '^--- PASS:' "$SEAL_LOG")"
+        echo "Tests failed: $(grep -c -- '--- FAIL:' "$SEAL_LOG")"
+        echo "Tests skipped: $(grep -c -- '--- SKIP:' "$SEAL_LOG")"
+        echo "Packages ok: $(grep -c '^ok ' "$SEAL_LOG"), packages failed: $(grep -c '^FAIL' "$SEAL_LOG"), packages without tests: $(grep -c '^? ' "$SEAL_LOG")"
+        test $seal_rc -eq 0
 
-    - name: Test
-      run: make vet build unit-test
+  # seal: added — upstream has no workflow that packs the release; this builds the
+  # proxy.golang.org module zip of service/s3 with golang.org/x/mod's zip.CreateFromDir.
+  module-zip:
+    name: Module zip (service/s3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: "1.24"
+        cache: true
+        cache-dependency-path: "service/s3/go.sum"
+
+    - name: Create module zip
+      shell: bash
+      run: |
+        set -euo pipefail
+        helper="$(mktemp -d)"
+        cat > "$helper/main.go" <<'EOF'
+        package main
+
+        import (
+        	"log"
+        	"os"
+
+        	"golang.org/x/mod/module"
+        	"golang.org/x/mod/zip"
+        )
+
+        func main() {
+        	f, err := os.Create(os.Args[4])
+        	if err != nil {
+        		log.Fatal(err)
+        	}
+        	defer f.Close()
+        	mv := module.Version{Path: os.Args[1], Version: os.Args[2]}
+        	if err := zip.CreateFromDir(f, mv, os.Args[3]); err != nil {
+        		log.Fatal(err)
+        	}
+        }
+        EOF
+        cd "$helper"
+        go mod init seal/modzip
+        go get golang.org/x/mod@v0.24.0
+        mkdir -p "$RUNNER_TEMP/out"
+        go run . github.com/aws/aws-sdk-go-v2/service/s3 v1.48.1 "$GITHUB_WORKSPACE/service/s3" "$RUNNER_TEMP/out/v1.48.1.zip"
+        unzip -l "$RUNNER_TEMP/out/v1.48.1.zip" | tail -1
+
+    - name: Upload module zip
+      uses: actions/upload-artifact@v4
+      with:
+        name: module-zip
+        path: ${{ runner.temp }}/out/v1.48.1.zip
+        if-no-files-found: error

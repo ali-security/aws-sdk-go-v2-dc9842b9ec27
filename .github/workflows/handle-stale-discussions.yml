@@ -1,7 +1,6 @@
 name: HandleStaleDiscussions
 on:
-  schedule:
-    - cron: '0 */4 * * *'
+  workflow_dispatch: {}
   discussion_comment:
     types: [created]
 
